@@ -50,27 +50,27 @@ function saveSectorMapToDisk() {
 // Normalize stock data to our format
 function normalizeStockData(stock, symbol = null) {
   const sym = symbol || stock.symbol || '';
-  const price = stock.lastPrice || stock.ltP || 0;
-  const prevClose = stock.previousClose || stock.pCls || price;
+  const price = stock.lastPrice || stock.ltP || stock.last || 0;
+  const prevClose = stock.previousClose || stock.pCls || stock.prevClose || price;
   const change = stock.change || stock.cng || (price - prevClose);
-  const changePercent = stock.pChange || stock.per || (prevClose ? ((price - prevClose) / prevClose) * 100 : 0);
+  const changePercent = stock.pChange || stock.per || stock.percentChange || (prevClose ? ((price - prevClose) / prevClose) * 100 : 0);
 
   return {
     symbol: sym,
     name: stock.companyName || stock.name || stock.symbol || sym,
     exchange: 'NSE',
-    sector: SYMBOL_TO_SECTOR[sym] || stock.sector || '',
-    lastPrice: price,
-    previousClose: prevClose,
-    open: stock.open || stock.opn || price,
-    dayHigh: stock.dayHigh || stock.high || price,
-    dayLow: stock.dayLow || stock.low || price,
-    change: Number(change.toFixed(2)),
-    changePercent: Number(changePercent.toFixed(2)),
-    volume: stock.totalTradedVolume || stock.qty || 0,
-    turnover: stock.totalTradedValue || null,
-    yearHigh: stock.yearHigh || stock.wkhi || null,
-    yearLow: stock.yearLow || stock.wklo || null,
+    sector: SYMBOL_TO_SECTOR[sym] || stock.sector || stock.meta?.industry || '',
+    lastPrice: Number(price) || 0,
+    previousClose: Number(prevClose) || 0,
+    open: stock.open || stock.opn || Number(price) || 0,
+    dayHigh: stock.dayHigh || stock.high || Number(price) || 0,
+    dayLow: stock.dayLow || stock.low || Number(price) || 0,
+    change: Number(Number(change).toFixed(2)) || 0,
+    changePercent: Number(Number(changePercent).toFixed(2)) || 0,
+    volume: stock.totalTradedVolume || stock.qty || stock.tradedQuantity || 0,
+    turnover: stock.totalTradedValue || stock.value || null,
+    yearHigh: stock.yearHigh || stock.wkhi || stock['52WH'] || null,
+    yearLow: stock.yearLow || stock.wklo || stock['52WL'] || null,
     vwap: stock.vwap || null,
     lastUpdated: new Date().toISOString()
   };
@@ -78,24 +78,24 @@ function normalizeStockData(stock, symbol = null) {
 
 // Normalize index data
 function normalizeIndexData(index) {
-  const price = index.last || index.lastPrice || 0;
-  const prevClose = index.previousClose || price;
+  const price = index.last || index.lastPrice || index.currentValue || 0;
+  const prevClose = index.previousClose || index.prevClose || price;
   const change = index.variation || index.change || (price - prevClose);
   const changePercent = index.percentChange || index.pChange || (prevClose ? ((price - prevClose) / prevClose) * 100 : 0);
 
   return {
-    symbol: index.key || index.index || index.symbol,
-    name: index.index || index.indexName || index.key,
+    symbol: index.indexSymbol || index.key || index.index || index.symbol,
+    name: index.index || index.indexName || index.key || index.name,
     exchange: 'NSE',
-    currentValue: price,
-    previousClose: prevClose,
-    open: index.open || price,
-    dayHigh: index.high || price,
-    dayLow: index.low || price,
+    currentValue: Number(price) || 0,
+    previousClose: Number(prevClose) || 0,
+    open: index.open || Number(price) || 0,
+    dayHigh: index.high || Number(price) || 0,
+    dayLow: index.low || Number(price) || 0,
     yearHigh: index.yearHigh || null,
     yearLow: index.yearLow || null,
-    change: Number(change.toFixed(2)),
-    changePercent: Number(changePercent.toFixed(2)),
+    change: Number(Number(change).toFixed(2)) || 0,
+    changePercent: Number(Number(changePercent).toFixed(2)) || 0,
     volume: 0,
     lastUpdated: new Date().toISOString()
   };
@@ -163,7 +163,7 @@ class NseProvider {
     }
   }
 
-  // Get market indices
+  // Get market indices using getAllIndices
   static async getIndices() {
     const now = Date.now();
     
@@ -173,12 +173,18 @@ class NseProvider {
     }
     
     try {
-      const indicesData = await nseIndia.getEquityStockIndices('NIFTY 50');
+      const indicesData = await nseIndia.getAllIndices();
       
       if (indicesData && indicesData.data) {
-        // Get main indices from the response
+        // Filter main indices
+        const mainIndexNames = [
+          'NIFTY 50', 'NIFTY NEXT 50', 'NIFTY BANK', 'NIFTY IT', 
+          'NIFTY AUTO', 'NIFTY PHARMA', 'NIFTY METAL', 'NIFTY ENERGY',
+          'NIFTY FMCG', 'NIFTY REALTY', 'NIFTY INFRA', 'NIFTY FIN SERVICE'
+        ];
+        
         const mainIndices = indicesData.data
-          .filter(idx => idx.priority === 1 || ['NIFTY 50', 'NIFTY BANK', 'NIFTY IT', 'NIFTY NEXT 50'].includes(idx.index))
+          .filter(idx => mainIndexNames.includes(idx.index) || idx.index?.startsWith('NIFTY'))
           .slice(0, 15)
           .map(normalizeIndexData);
         
@@ -196,17 +202,67 @@ class NseProvider {
     }
   }
 
-  // Get top gainers
+  // Get all quotes using pre-open market data (works even when market is closed)
+  static async getAllQuotes() {
+    const now = Date.now();
+    
+    // Return cache if valid
+    if (cachedStocks && cachedStocks.length > 0 && (now - lastStocksFetchTime) < STOCKS_CACHE_TTL) {
+      return cachedStocks;
+    }
+    
+    try {
+      // Use pre-open market data - has all stocks with latest prices
+      const preOpenData = await nseIndia.getPreOpenMarketData();
+      
+      if (preOpenData && preOpenData.data && preOpenData.data.length > 0) {
+        const stocks = preOpenData.data
+          .filter(item => item.metadata && item.metadata.symbol && item.metadata.lastPrice)
+          .map(item => {
+            const meta = item.metadata;
+            return normalizeStockData({
+              symbol: meta.symbol,
+              lastPrice: meta.lastPrice,
+              previousClose: meta.previousClose,
+              change: meta.change,
+              pChange: meta.pChange,
+              open: meta.iep || meta.lastPrice,
+              dayHigh: meta.yearHigh, // Using yearHigh as dayHigh not available
+              dayLow: meta.yearLow,   // Using yearLow as dayLow not available
+              totalTradedVolume: meta.finalQuantity,
+              totalTradedValue: meta.totalTurnover,
+              yearHigh: meta.yearHigh,
+              yearLow: meta.yearLow,
+              companyName: meta.symbol // Name not available in this API
+            }, meta.symbol);
+          });
+        
+        if (stocks.length > 0) {
+          cachedStocks = stocks;
+          lastStocksFetchTime = now;
+          logger.info(`Fetched ${stocks.length} stocks from NSE pre-open data`);
+        }
+      }
+      
+      return cachedStocks || [];
+    } catch (error) {
+      logger.error(`getAllQuotes error: ${error.message}`);
+      return cachedStocks || [];
+    }
+  }
+
+  // Get top gainers - filter from all quotes
   static async getTopGainers(limit = 10) {
     try {
-      const data = await nseIndia.getGainersAndLosersByIndex('NIFTY 500');
+      const allStocks = await this.getAllQuotes();
       
-      if (data && data.gainers) {
-        const gainers = data.gainers
-          .slice(0, limit)
-          .map(stock => normalizeStockData(stock, stock.symbol));
+      if (allStocks && allStocks.length > 0) {
+        const gainers = allStocks
+          .filter(s => s.changePercent > 0)
+          .sort((a, b) => b.changePercent - a.changePercent)
+          .slice(0, limit);
         
-        logger.info(`Fetched ${gainers.length} gainers from NSE`);
+        logger.info(`Got ${gainers.length} gainers`);
         return gainers;
       }
       
@@ -217,17 +273,18 @@ class NseProvider {
     }
   }
 
-  // Get top losers
+  // Get top losers - filter from all quotes
   static async getTopLosers(limit = 10) {
     try {
-      const data = await nseIndia.getGainersAndLosersByIndex('NIFTY 500');
+      const allStocks = await this.getAllQuotes();
       
-      if (data && data.losers) {
-        const losers = data.losers
-          .slice(0, limit)
-          .map(stock => normalizeStockData(stock, stock.symbol));
+      if (allStocks && allStocks.length > 0) {
+        const losers = allStocks
+          .filter(s => s.changePercent < 0)
+          .sort((a, b) => a.changePercent - b.changePercent)
+          .slice(0, limit);
         
-        logger.info(`Fetched ${losers.length} losers from NSE`);
+        logger.info(`Got ${losers.length} losers`);
         return losers;
       }
       
@@ -238,17 +295,18 @@ class NseProvider {
     }
   }
 
-  // Get most active stocks
+  // Get most active stocks - sort by volume
   static async getMostActive(limit = 10) {
     try {
-      const data = await nseIndia.getMostActiveEquities();
+      const allStocks = await this.getAllQuotes();
       
-      if (data && data.data) {
-        const active = data.data
-          .slice(0, limit)
-          .map(stock => normalizeStockData(stock, stock.symbol));
+      if (allStocks && allStocks.length > 0) {
+        const active = allStocks
+          .filter(s => s.volume > 0)
+          .sort((a, b) => b.volume - a.volume)
+          .slice(0, limit);
         
-        logger.info(`Fetched ${active.length} most active stocks from NSE`);
+        logger.info(`Got ${active.length} most active stocks`);
         return active;
       }
       
@@ -256,46 +314,6 @@ class NseProvider {
     } catch (error) {
       logger.error(`getMostActive error: ${error.message}`);
       return [];
-    }
-  }
-
-  // Get all quotes (uses index-based data for better performance)
-  static async getAllQuotes() {
-    const now = Date.now();
-    
-    // Return cache if valid
-    if (cachedStocks && cachedStocks.length > 0 && (now - lastStocksFetchTime) < STOCKS_CACHE_TTL) {
-      return cachedStocks;
-    }
-    
-    try {
-      // Get stocks from NIFTY 500 index (covers most actively traded stocks)
-      const indexData = await nseIndia.getEquityStockIndices('NIFTY 500');
-      
-      if (indexData && indexData.data) {
-        const stocks = indexData.data
-          .filter(stock => stock.symbol && stock.lastPrice)
-          .map(stock => normalizeStockData(stock, stock.symbol));
-        
-        if (stocks.length > 0) {
-          cachedStocks = stocks;
-          lastStocksFetchTime = now;
-          
-          // Update sector map
-          stocks.forEach(stock => {
-            if (stock.sector) {
-              SYMBOL_TO_SECTOR[stock.symbol] = stock.sector;
-            }
-          });
-          
-          logger.info(`Fetched ${stocks.length} stocks from NIFTY 500 index`);
-        }
-      }
-      
-      return cachedStocks || [];
-    } catch (error) {
-      logger.error(`getAllQuotes error: ${error.message}`);
-      return cachedStocks || [];
     }
   }
 
@@ -354,10 +372,7 @@ class NseProvider {
     const sym = symbol.toUpperCase().replace('-EQ', '').replace('.NS', '');
     
     try {
-      const [details, corpInfo] = await Promise.all([
-        nseIndia.getEquityDetails(sym).catch(() => null),
-        nseIndia.getEquityCorporateInfo(sym).catch(() => null)
-      ]);
+      const details = await nseIndia.getEquityDetails(sym);
       
       if (!details) return null;
       
@@ -391,11 +406,14 @@ class NseProvider {
   // Price shockers (gainers and losers combined)
   static async getPriceShockers() {
     try {
-      const data = await nseIndia.getGainersAndLosersByIndex('NIFTY 500');
+      const allStocks = await this.getAllQuotes();
+      
+      const gainers = allStocks.filter(s => s.changePercent > 0).sort((a, b) => b.changePercent - a.changePercent);
+      const losers = allStocks.filter(s => s.changePercent < 0).sort((a, b) => a.changePercent - b.changePercent);
       
       return {
-        gainers: (data?.gainers || []).map(s => normalizeStockData(s, s.symbol)),
-        losers: (data?.losers || []).map(s => normalizeStockData(s, s.symbol)),
+        gainers,
+        losers,
         timestamp: new Date().toISOString()
       };
     } catch (error) {
@@ -487,12 +505,15 @@ async function init() {
   try {
     // Fetch symbols
     await NseProvider.getAllSymbols();
+    logger.info(`Loaded ${cachedSymbols.length} symbols`);
     
     // Fetch indices
     await NseProvider.getIndices();
+    logger.info(`Loaded ${cachedIndices?.length || 0} indices`);
     
     // Fetch stock data
     await NseProvider.getAllQuotes();
+    logger.info(`Loaded ${cachedStocks?.length || 0} stocks`);
     
     isInitialized = true;
     logger.info(`NSE provider initialized. Stocks: ${cachedStocks?.length || 0}, Indices: ${cachedIndices?.length || 0}`);
