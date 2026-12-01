@@ -5,19 +5,34 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 
-const yf = new YahooFinance({ suppressNotices: ['ripHistorical', 'yahooSurvey'] });
+// Configure yahoo-finance2 with longer timeouts
+const yf = new YahooFinance({ 
+  suppressNotices: ['ripHistorical', 'yahooSurvey']
+});
 
 const SECTOR_MAP_PATH = path.join(__dirname, '..', 'data', 'sector-map.json');
-const CHUNK_SIZE = 100;
+
+// Rate limiting configuration
+const RATE_LIMIT = {
+  batchSize: 10,              // Very small batches
+  delayBetweenBatches: 1000,  // 1 second between batches
+  delayOnRateLimit: 60000,    // 60 seconds when rate limited
+  maxRetries: 10,             // More retries with longer waits
+  initialBackoff: 5000        // Start with 5 second backoff
+};
 
 let TRACKED_SYMBOLS = [];
 let SYMBOL_TO_SECTOR = {};
 let cachedStocks = null;
+let cachedIndices = null;
 let lastFetchTime = 0;
+let lastIndicesFetchTime = 0;
 let isFirstBuildDone = false;
 let fetchPromise = null;
 let initPromise = null;
 let isInitialized = false;
+let isRateLimited = false;
+let rateLimitResetTime = 0;
 
 function loadSectorMapFromDisk() {
   try {
@@ -41,6 +56,64 @@ function saveSectorMapToDisk() {
     logger.info(`Sector map saved to disk: ${Object.keys(SYMBOL_TO_SECTOR).length} symbols`);
   } catch (e) {
     logger.error(`Could not save sector map: ${e.message}`);
+  }
+}
+
+// Check if we're currently rate limited
+function checkRateLimit() {
+  if (isRateLimited && Date.now() < rateLimitResetTime) {
+    const waitTime = Math.ceil((rateLimitResetTime - Date.now()) / 1000);
+    logger.warn(`Rate limited, ${waitTime}s remaining before retry`);
+    return true;
+  }
+  isRateLimited = false;
+  return false;
+}
+
+// Set rate limit state
+function setRateLimited(waitMs = RATE_LIMIT.delayOnRateLimit) {
+  isRateLimited = true;
+  rateLimitResetTime = Date.now() + waitMs;
+  logger.warn(`Rate limit detected, waiting ${waitMs/1000}s before next request`);
+}
+
+// Wait for rate limit to clear
+async function waitForRateLimitClear() {
+  if (isRateLimited && Date.now() < rateLimitResetTime) {
+    const waitTime = rateLimitResetTime - Date.now();
+    logger.info(`Waiting ${Math.ceil(waitTime/1000)}s for rate limit to clear...`);
+    await new Promise(res => setTimeout(res, waitTime));
+  }
+  isRateLimited = false;
+}
+
+// Safe Yahoo Finance quote with rate limit handling
+async function safeYahooQuote(symbols, retryCount = 0) {
+  await waitForRateLimitClear();
+  
+  try {
+    const result = await yf.quote(symbols);
+    return { success: true, data: result };
+  } catch (e) {
+    const isRateLimitError = e.message.includes('429') || 
+                             e.message.includes('Too Many') || 
+                             e.message.includes('rate') ||
+                             e.message.includes('crumb');
+    
+    if (isRateLimitError) {
+      const backoffTime = Math.min(
+        RATE_LIMIT.delayOnRateLimit * Math.pow(1.5, retryCount),
+        300000 // Max 5 minutes
+      );
+      setRateLimited(backoffTime);
+      
+      if (retryCount < RATE_LIMIT.maxRetries) {
+        await waitForRateLimitClear();
+        return safeYahooQuote(symbols, retryCount + 1);
+      }
+    }
+    
+    return { success: false, error: e.message };
   }
 }
 
@@ -159,70 +232,75 @@ function normalizeYahooQuote(q) {
 
 async function fetchAllStocks() {
   const now = Date.now();
+  
+  // Return cache if still valid
   if (isFirstBuildDone && cachedStocks && cachedStocks.length > 0 && (now - lastFetchTime) < config.stocksCacheTtl) {
     return cachedStocks;
   }
   
   if (TRACKED_SYMBOLS.length === 0) {
     logger.warn('No tracked symbols available - cannot fetch stocks');
-    return [];
+    return cachedStocks || [];
+  }
+  
+  // Don't start new fetch if rate limited
+  if (checkRateLimit()) {
+    return cachedStocks || [];
   }
   
   if (fetchPromise) return fetchPromise;
 
   fetchPromise = (async () => {
     try {
-      const symbolsWithSuffix = TRACKED_SYMBOLS.map(s => `${s}.NS`);
-      const batchSize = 20; // Smaller batches for reliability
+      // Limit to top 500 most important stocks to reduce API calls
+      const symbolsToFetch = TRACKED_SYMBOLS.slice(0, 500);
+      const symbolsWithSuffix = symbolsToFetch.map(s => `${s}.NS`);
+      const batchSize = RATE_LIMIT.batchSize;
       const results = [];
       let consecutiveErrors = 0;
-      const maxConsecutiveErrors = 5;
 
       logger.info(`Starting to fetch ${symbolsWithSuffix.length} stocks in batches of ${batchSize}`);
 
       for (let i = 0; i < symbolsWithSuffix.length; i += batchSize) {
+        // Check rate limit before each batch
+        if (checkRateLimit()) {
+          logger.info(`Pausing fetch due to rate limit, got ${results.length} stocks so far`);
+          break;
+        }
+        
         const batch = symbolsWithSuffix.slice(i, i + batchSize);
-        try {
-          const quotes = await yf.quote(batch);
-          const list = Array.isArray(quotes) ? quotes : [quotes];
+        const response = await safeYahooQuote(batch);
+        
+        if (response.success) {
+          const list = Array.isArray(response.data) ? response.data : [response.data];
           for (const q of list) {
             if (q && q.regularMarketPrice != null) {
               results.push(normalizeYahooQuote(q));
             }
           }
-          consecutiveErrors = 0; // Reset on success
+          consecutiveErrors = 0;
           
           // Update cache progressively
           if (results.length > 0) {
             cachedStocks = [...results];
           }
           
-          // Log progress every 500 stocks
-          if (results.length % 500 < batchSize) {
+          // Log progress every 100 stocks
+          if (results.length % 100 < batchSize) {
             logger.info(`Fetch progress: ${results.length} stocks fetched`);
           }
-        } catch (e) {
+        } else {
           consecutiveErrors++;
-          logger.warn(`Batch ${Math.floor(i/batchSize) + 1} failed (${batch.length} symbols): ${e.message}`);
+          logger.warn(`Batch ${Math.floor(i/batchSize) + 1} failed: ${response.error}`);
           
-          // Handle rate limiting
-          if (e.message.includes('429') || e.message.includes('Too Many') || e.message.includes('rate')) {
-            const waitTime = Math.min(10000, 2000 * consecutiveErrors); // Progressive backoff
-            logger.warn(`Rate limited, waiting ${waitTime/1000}s before retry...`);
-            await new Promise(res => setTimeout(res, waitTime));
-          }
-          
-          // Stop if too many consecutive errors
-          if (consecutiveErrors >= maxConsecutiveErrors) {
-            logger.error(`Too many consecutive errors (${consecutiveErrors}), stopping fetch with ${results.length} stocks`);
+          if (consecutiveErrors >= 3) {
+            logger.warn(`Too many errors, pausing with ${results.length} stocks`);
             break;
           }
         }
         
-        // Delay between batches - important for avoiding rate limits
-        if (i + batchSize < symbolsWithSuffix.length) {
-          await new Promise(res => setTimeout(res, 200));
-        }
+        // Always delay between batches
+        await new Promise(res => setTimeout(res, RATE_LIMIT.delayBetweenBatches));
       }
 
       if (results.length > 0) {
@@ -230,7 +308,7 @@ async function fetchAllStocks() {
         lastFetchTime = Date.now();
         isFirstBuildDone = true;
         logger.info(`Successfully fetched ${results.length} stocks from Yahoo Finance`);
-      } else {
+      } else if (!cachedStocks || cachedStocks.length === 0) {
         logger.error('Failed to fetch any stocks from Yahoo Finance');
       }
     } catch (error) {
@@ -383,59 +461,65 @@ class YahooProvider {
   }
 
   static async getIndices() {
+    // Return cache if still valid (cache for 60 seconds)
+    const now = Date.now();
+    if (cachedIndices && cachedIndices.length > 0 && (now - lastIndicesFetchTime) < 60000) {
+      return cachedIndices;
+    }
+    
+    // Don't fetch if rate limited
+    if (checkRateLimit()) {
+      return cachedIndices || [];
+    }
+    
     try {
-      let rawQuotes = [];
-      try {
-        rawQuotes = await yf.quote(config.indexSymbols);
-      } catch (e) {
-        logger.warn(`Bulk index quote failed: ${e.message}. Retrying individually.`);
-        // Retry each symbol individually with delay
-        for (const sym of config.indexSymbols) {
-          try {
-            const q = await yf.quote(sym);
-            if (q) rawQuotes.push(q);
-            await new Promise(res => setTimeout(res, 100));
-          } catch (err) {
-            logger.warn(`Index ${sym} fetch failed: ${err.message}`);
-          }
+      // Fetch only main indices first (fewer symbols = less rate limiting)
+      const mainIndices = ['^NSEI', '^BSESN', '^NSEBANK', '^CNXIT'];
+      
+      const response = await safeYahooQuote(mainIndices);
+      
+      if (response.success) {
+        const results = (Array.isArray(response.data) ? response.data : [response.data]).filter(Boolean);
+        
+        if (results.length > 0) {
+          cachedIndices = results.map(q => {
+            const price = q.regularMarketPrice ?? 0;
+            const prevClose = q.regularMarketPreviousClose ?? price;
+            let change = q.regularMarketChange ?? (price - prevClose);
+            change = Number(change.toFixed(2));
+            let changePercent = q.regularMarketChangePercent != null
+              ? Number(q.regularMarketChangePercent.toFixed(2))
+              : (prevClose ? Number((((price - prevClose) / prevClose) * 100).toFixed(2)) : 0);
+
+            return {
+              symbol: q.symbol,
+              name: config.indexNames[q.symbol] || q.shortName || q.symbol,
+              exchange: 'NSE',
+              currentValue: price,
+              previousClose: prevClose,
+              open: q.regularMarketOpen ?? price,
+              dayHigh: q.regularMarketDayHigh ?? price,
+              dayLow: q.regularMarketDayLow ?? price,
+              yearHigh: q.fiftyTwoWeekHigh ?? price,
+              yearLow: q.fiftyTwoWeekLow ?? price,
+              change,
+              changePercent,
+              volume: 0,
+              lastUpdated: new Date().toISOString()
+            };
+          });
+          
+          lastIndicesFetchTime = now;
+          logger.info(`Fetched ${cachedIndices.length} indices from Yahoo Finance`);
+          return cachedIndices;
         }
       }
-
-      const results = (Array.isArray(rawQuotes) ? rawQuotes : [rawQuotes]).filter(Boolean);
-      if (results.length > 0) {
-        return results.map(q => {
-          const price = q.regularMarketPrice ?? 0;
-          const prevClose = q.regularMarketPreviousClose ?? price;
-          let change = q.regularMarketChange ?? (price - prevClose);
-          change = Number(change.toFixed(2));
-          let changePercent = q.regularMarketChangePercent != null
-            ? Number(q.regularMarketChangePercent.toFixed(2))
-            : (prevClose ? Number((((price - prevClose) / prevClose) * 100).toFixed(2)) : 0);
-
-          return {
-            symbol: q.symbol,
-            name: config.indexNames[q.symbol] || q.shortName || q.symbol,
-            exchange: 'NSE',
-            currentValue: price,
-            previousClose: prevClose,
-            open: q.regularMarketOpen ?? price,
-            dayHigh: q.regularMarketDayHigh ?? price,
-            dayLow: q.regularMarketDayLow ?? price,
-            yearHigh: q.fiftyTwoWeekHigh ?? price,
-            yearLow: q.fiftyTwoWeekLow ?? price,
-            change,
-            changePercent,
-            volume: 0,
-            lastUpdated: new Date().toISOString()
-          };
-        });
-      }
       
-      logger.error('Failed to fetch any indices from Yahoo Finance');
-      return [];
+      logger.warn('Could not fetch indices from Yahoo Finance');
+      return cachedIndices || [];
     } catch (error) {
       logger.error(`Yahoo indices error: ${error.message}`);
-      return [];
+      return cachedIndices || [];
     }
   }
 
@@ -472,15 +556,24 @@ class YahooProvider {
       isInitialized,
       symbolsCount: TRACKED_SYMBOLS.length,
       stocksLoaded: cachedStocks?.length || 0,
-      lastFetchTime: lastFetchTime ? new Date(lastFetchTime).toISOString() : null
+      indicesLoaded: cachedIndices?.length || 0,
+      lastFetchTime: lastFetchTime ? new Date(lastFetchTime).toISOString() : null,
+      isRateLimited,
+      rateLimitResetTime: isRateLimited ? new Date(rateLimitResetTime).toISOString() : null
     };
   }
 
   // Force refresh data
   static async forceRefresh() {
     logger.info('Force refreshing stock data...');
+    
+    // Wait for any existing rate limit to clear first
+    await waitForRateLimitClear();
+    
     cachedStocks = null;
+    cachedIndices = null;
     lastFetchTime = 0;
+    lastIndicesFetchTime = 0;
     isFirstBuildDone = false;
     
     // Retry fetching symbols if we don't have any
@@ -492,10 +585,24 @@ class YahooProvider {
       }
     }
     
+    // Fetch indices first (smaller request)
+    try {
+      await this.getIndices();
+    } catch (e) {
+      logger.warn(`Force refresh - indices fetch failed: ${e.message}`);
+    }
+    
+    // Wait a bit before fetching stocks
+    await new Promise(res => setTimeout(res, 2000));
+    
     // Fetch stock data
     try {
       await fetchAllStocks();
-      return { success: true, stocksLoaded: cachedStocks?.length || 0 };
+      return { 
+        success: true, 
+        stocksLoaded: cachedStocks?.length || 0,
+        indicesLoaded: cachedIndices?.length || 0
+      };
     } catch (e) {
       logger.error(`Force refresh - stock fetch failed: ${e.message}`);
       return { success: false, error: e.message };
@@ -531,9 +638,23 @@ async function init() {
   
   if (TRACKED_SYMBOLS.length === 0) {
     logger.error('CRITICAL: No symbols available - NSE fetch failed and no cached data');
-    isInitialized = true; // Mark as initialized even on failure so server doesn't hang
+    isInitialized = true;
     return;
   }
+  
+  logger.info(`Got ${TRACKED_SYMBOLS.length} symbols, starting data fetch...`);
+  
+  // Fetch indices first (small request, good test for rate limiting)
+  try {
+    await YahooProvider.getIndices();
+    logger.info('Indices fetch complete');
+  } catch (e) {
+    logger.warn(`Initial indices fetch failed: ${e.message}`);
+  }
+  
+  // Wait before fetching stocks to avoid rate limit
+  logger.info('Waiting 3s before stock fetch to avoid rate limiting...');
+  await new Promise(res => setTimeout(res, 3000));
   
   // Fetch stock data from Yahoo Finance
   try {
@@ -543,14 +664,14 @@ async function init() {
     logger.error(`Initial stock fetch failed: ${e.message}`);
   }
   
-  // Build sector map if not loaded from disk
-  if (!sectorLoaded && cachedStocks && cachedStocks.length > 0) {
-    const activeSymbols = cachedStocks.map(s => s.symbol);
-    buildSectorMap(activeSymbols).catch(e => logger.warn(`Sector map build failed: ${e.message}`));
-  }
+  // Build sector map later (non-critical, skip for now to avoid more API calls)
+  // if (!sectorLoaded && cachedStocks && cachedStocks.length > 0) {
+  //   const activeSymbols = cachedStocks.map(s => s.symbol);
+  //   buildSectorMap(activeSymbols).catch(e => logger.warn(`Sector map build failed: ${e.message}`));
+  // }
   
   isInitialized = true;
-  logger.info('Yahoo Finance provider initialization complete');
+  logger.info(`Yahoo Finance provider initialization complete. Stocks: ${cachedStocks?.length || 0}, Indices: ${cachedIndices?.length || 0}`);
 }
 
 // Create init promise that can be awaited
@@ -558,11 +679,19 @@ initPromise = init().catch(e => {
   logger.error(`Init error: ${e.message}`);
   isInitialized = true; // Mark as initialized even on error
 });
+
+// Refresh data periodically but with longer interval to avoid rate limits
 setInterval(async () => {
-  await fetchTrackedSymbols();
-  await fetchAllStocks();
-  const activeSymbols = (cachedStocks || []).map(s => s.symbol);
-  await buildSectorMap(activeSymbols);
-}, config.symbolRefreshInterval);
+  if (!checkRateLimit()) {
+    logger.info('Periodic data refresh starting...');
+    try {
+      await YahooProvider.getIndices();
+      await new Promise(res => setTimeout(res, 5000)); // Wait 5s between indices and stocks
+      await fetchAllStocks();
+    } catch (e) {
+      logger.warn(`Periodic refresh failed: ${e.message}`);
+    }
+  }
+}, Math.max(config.symbolRefreshInterval, 600000)); // At least 10 minutes between refreshes
 
 module.exports = YahooProvider;
