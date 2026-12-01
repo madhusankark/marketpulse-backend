@@ -179,6 +179,23 @@ async function start() {
       logger.info('Stale market data caches flushed on startup');
     }).catch(() => {});
 
+    // Wait for Yahoo Finance data to initialize (with timeout)
+    logger.info('Waiting for market data initialization...');
+    const initTimeout = 120000; // 2 minutes max wait
+    const startTime = Date.now();
+    
+    try {
+      await Promise.race([
+        YahooProvider.waitForInit(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Init timeout')), initTimeout))
+      ]);
+      
+      const status = YahooProvider.getStatus();
+      logger.info(`Market data ready: ${status.stocksLoaded} stocks loaded in ${(Date.now() - startTime) / 1000}s`);
+    } catch (initErr) {
+      logger.warn(`Market data init incomplete after ${initTimeout/1000}s: ${initErr.message}. Server will continue...`);
+    }
+
     server.listen(PORT, () => {
       logger.info(`MarketPulse server running on port ${PORT}`);
       logger.info(`API docs available at http://localhost:${PORT}/api-docs`);

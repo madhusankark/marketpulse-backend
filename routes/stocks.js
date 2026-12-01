@@ -1,7 +1,49 @@
 const express = require('express');
 const router = express.Router();
 const MarketDataService = require('../services/marketDataService');
+const YahooProvider = require('../services/yahooProvider');
 const { protect } = require('../middleware/auth');
+
+// GET /api/stocks/status - Check data loading status
+router.get('/status', async (req, res) => {
+  try {
+    const status = YahooProvider.getStatus();
+    const quotes = await MarketDataService.getAllQuotes();
+    const indices = await MarketDataService.getMarketIndices();
+    res.json({
+      success: true,
+      data: {
+        ...status,
+        stocksAvailable: quotes.length,
+        indicesLoaded: indices.length,
+        isReady: YahooProvider.isReady(),
+        timestamp: new Date().toISOString()
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ 
+      success: false, 
+      message: error.message,
+      data: { isReady: false, stocksLoaded: 0, indicesLoaded: 0 }
+    });
+  }
+});
+
+// POST /api/stocks/refresh - Force refresh data (useful when production data is stale)
+router.post('/refresh', async (req, res) => {
+  try {
+    const result = await YahooProvider.forceRefresh();
+    res.json({
+      success: result.success,
+      data: result,
+      message: result.success 
+        ? `Successfully refreshed ${result.stocksLoaded} stocks`
+        : `Refresh failed: ${result.error}`
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
 
 // GET /api/stocks/search?q=reliance
 router.get('/search', async (req, res) => {

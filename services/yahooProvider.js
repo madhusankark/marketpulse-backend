@@ -10,27 +10,14 @@ const yf = new YahooFinance({ suppressNotices: ['ripHistorical', 'yahooSurvey'] 
 const SECTOR_MAP_PATH = path.join(__dirname, '..', 'data', 'sector-map.json');
 const CHUNK_SIZE = 100;
 
-const FALLBACK_INDICES = [
-  { symbol: '^NSEI', name: 'NIFTY 50', exchange: 'NSE', currentValue: 24072.95, previousClose: 24154.9, open: 24152.05, dayHigh: 24172.85, dayLow: 24027.9, yearHigh: 26373.2, yearLow: 22182.55, change: -81.95, changePercent: -0.34, volume: 0, lastUpdated: new Date().toISOString() },
-  { symbol: '^BSESN', name: 'SENSEX', exchange: 'NSE', currentValue: 76903.07, previousClose: 77235.46, open: 77218.05, dayHigh: 77347.81, dayLow: 76823.91, yearHigh: 86159.02, yearLow: 71545.81, change: -332.39, changePercent: -0.43, volume: 0, lastUpdated: new Date().toISOString() },
-  { symbol: '^NSEBANK', name: 'NIFTY BANK', exchange: 'NSE', currentValue: 57139.9, previousClose: 57262.4, open: 57260.65, dayHigh: 57356.85, dayLow: 57001.75, yearHigh: 61764.85, yearLow: 49954.85, change: -122.5, changePercent: -0.21, volume: 0, lastUpdated: new Date().toISOString() },
-  { symbol: '^CNXIT', name: 'NIFTY IT', exchange: 'NSE', currentValue: 30390.95, previousClose: 30213.45, open: 30461.1, dayHigh: 30659.8, dayLow: 30165, yearHigh: 40301.4, yearLow: 25699.1, change: 177.5, changePercent: 0.59, volume: 0, lastUpdated: new Date().toISOString() },
-  { symbol: '^CNXAUTO', name: 'NIFTY AUTO', exchange: 'NSE', currentValue: 29213.75, previousClose: 29264.55, open: 29224.1, dayHigh: 29317, dayLow: 29076.7, yearHigh: 29317, yearLow: 10092.6, change: -50.8, changePercent: -0.17, volume: 0, lastUpdated: new Date().toISOString() },
-  { symbol: '^CNXPHARMA', name: 'NIFTY PHARMA', exchange: 'NSE', currentValue: 26254.3, previousClose: 26361.9, open: 26337.9, dayHigh: 26434.35, dayLow: 26251.45, yearHigh: 26801.2, yearLow: 21149.9, change: -107.6, changePercent: -0.41, volume: 0, lastUpdated: new Date().toISOString() },
-  { symbol: '^CNXMETAL', name: 'NIFTY METAL', exchange: 'NSE', currentValue: 12971.95, previousClose: 13025.3, open: 12980.2, dayHigh: 13019, dayLow: 12907.85, yearHigh: 13019, yearLow: 4437.3, change: -53.35, changePercent: -0.41, volume: 0, lastUpdated: new Date().toISOString() },
-  { symbol: '^CNXENERGY', name: 'NIFTY ENERGY', exchange: 'NSE', currentValue: 38215.2, previousClose: 38578.85, open: 38583.5, dayHigh: 38588.3, dayLow: 38130.8, yearHigh: 38588.3, yearLow: 21631.1, change: -363.65, changePercent: -0.94, volume: 0, lastUpdated: new Date().toISOString() },
-  { symbol: '^CNXFMCG', name: 'NIFTY FMCG', exchange: 'NSE', currentValue: 47609.55, previousClose: 47734.8, open: 47746.6, dayHigh: 47950.7, dayLow: 47465.05, yearHigh: 48326.05, yearLow: 35826.7, change: -125.25, changePercent: -0.26, volume: 0, lastUpdated: new Date().toISOString() },
-  { symbol: '^CNXREALTY', name: 'NIFTY REALTY', exchange: 'NSE', currentValue: 892.95, previousClose: 895.8, open: 897.65, dayHigh: 898.85, dayLow: 886.55, yearHigh: 898.85, yearLow: 365.75, change: -2.85, changePercent: -0.32, volume: 0, lastUpdated: new Date().toISOString() },
-  { symbol: '^CNXMEDIA', name: 'NIFTY MEDIA', exchange: 'NSE', currentValue: 1601.4, previousClose: 1602.2, open: 1600.95, dayHigh: 1608.8, dayLow: 1596.15, yearHigh: 2236.1, yearLow: 1596.15, change: -0.8, changePercent: -0.05, volume: 0, lastUpdated: new Date().toISOString() },
-  { symbol: '^CNXINFRA', name: 'NIFTY INFRASTRUCTURE', exchange: 'NSE', currentValue: 9318.25, previousClose: 9376.55, open: 9360.6, dayHigh: 9360.6, dayLow: 9310.4, yearHigh: 9368.75, yearLow: 4405.55, change: -58.3, changePercent: -0.62, volume: 0, lastUpdated: new Date().toISOString() }
-];
-
 let TRACKED_SYMBOLS = [];
 let SYMBOL_TO_SECTOR = {};
 let cachedStocks = null;
 let lastFetchTime = 0;
 let isFirstBuildDone = false;
 let fetchPromise = null;
+let initPromise = null;
+let isInitialized = false;
 
 function loadSectorMapFromDisk() {
   try {
@@ -60,22 +47,48 @@ function saveSectorMapToDisk() {
 async function fetchTrackedSymbols() {
   try {
     const csv = await new Promise((resolve, reject) => {
-      const req = https.get(config.nseArchivesUrl, { headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 5000 }, (res) => {
+      const req = https.get(config.nseArchivesUrl, { 
+        headers: { 
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          'Accept': 'text/csv,text/plain,*/*'
+        }, 
+        timeout: 30000  // 30 seconds for production cold starts
+      }, (res) => {
+        // Handle redirects
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          https.get(res.headers.location, { headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 30000 }, (res2) => {
+            let data = '';
+            res2.on('data', c => data += c);
+            res2.on('end', () => resolve(data));
+          }).on('error', reject);
+          return;
+        }
+        
+        if (res.statusCode !== 200) {
+          reject(new Error(`NSE returned status ${res.statusCode}`));
+          return;
+        }
+        
         let data = '';
         res.on('data', c => data += c);
         res.on('end', () => resolve(data));
       });
       req.on('error', reject);
-      req.on('timeout', () => { req.destroy(); reject(new Error('NSE archive fetch timed out')); });
+      req.on('timeout', () => { req.destroy(); reject(new Error('NSE archive fetch timed out after 30s')); });
     });
+    
     const lines = csv.trim().split('\n').slice(1);
     const downloaded = lines.filter(l => l.split(',')[2] === 'EQ').map(l => l.split(',')[0]).filter(Boolean);
+    
     if (downloaded.length > 0) {
       TRACKED_SYMBOLS = [...new Set([...TRACKED_SYMBOLS, ...downloaded])];
-      logger.info(`Tracked symbols updated: ${TRACKED_SYMBOLS.length}`);
+      logger.info(`Tracked symbols updated from NSE: ${TRACKED_SYMBOLS.length} symbols`);
+    } else {
+      logger.warn('NSE returned empty symbol list');
     }
   } catch (error) {
-    logger.warn(`Fetch tracked symbols note: ${error.message}. Using ${TRACKED_SYMBOLS.length} fallback symbols.`);
+    logger.error(`Failed to fetch tracked symbols from NSE: ${error.message}`);
+    throw error; // Re-throw so caller knows it failed
   }
 }
 
@@ -146,15 +159,26 @@ function normalizeYahooQuote(q) {
 
 async function fetchAllStocks() {
   const now = Date.now();
-  if (isFirstBuildDone && cachedStocks && (now - lastFetchTime) < config.stocksCacheTtl) return cachedStocks;
-  if (TRACKED_SYMBOLS.length === 0) return cachedStocks || [];
+  if (isFirstBuildDone && cachedStocks && cachedStocks.length > 0 && (now - lastFetchTime) < config.stocksCacheTtl) {
+    return cachedStocks;
+  }
+  
+  if (TRACKED_SYMBOLS.length === 0) {
+    logger.warn('No tracked symbols available - cannot fetch stocks');
+    return [];
+  }
+  
   if (fetchPromise) return fetchPromise;
 
   fetchPromise = (async () => {
     try {
       const symbolsWithSuffix = TRACKED_SYMBOLS.map(s => `${s}.NS`);
-      const batchSize = 35;
+      const batchSize = 20; // Smaller batches for reliability
       const results = [];
+      let consecutiveErrors = 0;
+      const maxConsecutiveErrors = 5;
+
+      logger.info(`Starting to fetch ${symbolsWithSuffix.length} stocks in batches of ${batchSize}`);
 
       for (let i = 0; i < symbolsWithSuffix.length; i += batchSize) {
         const batch = symbolsWithSuffix.slice(i, i + batchSize);
@@ -166,14 +190,38 @@ async function fetchAllStocks() {
               results.push(normalizeYahooQuote(q));
             }
           }
-          if (!cachedStocks || cachedStocks.length < results.length) {
+          consecutiveErrors = 0; // Reset on success
+          
+          // Update cache progressively
+          if (results.length > 0) {
             cachedStocks = [...results];
           }
+          
+          // Log progress every 500 stocks
+          if (results.length % 500 < batchSize) {
+            logger.info(`Fetch progress: ${results.length} stocks fetched`);
+          }
         } catch (e) {
-          logger.warn(`Batch quote chunk failed (${batch.length} symbols): ${e.message}`);
+          consecutiveErrors++;
+          logger.warn(`Batch ${Math.floor(i/batchSize) + 1} failed (${batch.length} symbols): ${e.message}`);
+          
+          // Handle rate limiting
+          if (e.message.includes('429') || e.message.includes('Too Many') || e.message.includes('rate')) {
+            const waitTime = Math.min(10000, 2000 * consecutiveErrors); // Progressive backoff
+            logger.warn(`Rate limited, waiting ${waitTime/1000}s before retry...`);
+            await new Promise(res => setTimeout(res, waitTime));
+          }
+          
+          // Stop if too many consecutive errors
+          if (consecutiveErrors >= maxConsecutiveErrors) {
+            logger.error(`Too many consecutive errors (${consecutiveErrors}), stopping fetch with ${results.length} stocks`);
+            break;
+          }
         }
+        
+        // Delay between batches - important for avoiding rate limits
         if (i + batchSize < symbolsWithSuffix.length) {
-          await new Promise(res => setTimeout(res, 80));
+          await new Promise(res => setTimeout(res, 200));
         }
       }
 
@@ -181,10 +229,12 @@ async function fetchAllStocks() {
         cachedStocks = results;
         lastFetchTime = Date.now();
         isFirstBuildDone = true;
-        logger.info(`Fetched ${results.length} active stocks in sequential batches`);
+        logger.info(`Successfully fetched ${results.length} stocks from Yahoo Finance`);
+      } else {
+        logger.error('Failed to fetch any stocks from Yahoo Finance');
       }
     } catch (error) {
-      logger.error(`Yahoo fetchAllStocks error: ${error.message}`);
+      logger.error(`fetchAllStocks error: ${error.message}`);
     } finally {
       fetchPromise = null;
     }
@@ -338,8 +388,17 @@ class YahooProvider {
       try {
         rawQuotes = await yf.quote(config.indexSymbols);
       } catch (e) {
-        logger.warn(`Bulk index quote note: ${e.message}. Retrying individually.`);
-        rawQuotes = await Promise.all(config.indexSymbols.map(sym => yf.quote(sym).catch(() => null)));
+        logger.warn(`Bulk index quote failed: ${e.message}. Retrying individually.`);
+        // Retry each symbol individually with delay
+        for (const sym of config.indexSymbols) {
+          try {
+            const q = await yf.quote(sym);
+            if (q) rawQuotes.push(q);
+            await new Promise(res => setTimeout(res, 100));
+          } catch (err) {
+            logger.warn(`Index ${sym} fetch failed: ${err.message}`);
+          }
+        }
       }
 
       const results = (Array.isArray(rawQuotes) ? rawQuotes : [rawQuotes]).filter(Boolean);
@@ -371,10 +430,13 @@ class YahooProvider {
           };
         });
       }
+      
+      logger.error('Failed to fetch any indices from Yahoo Finance');
+      return [];
     } catch (error) {
       logger.error(`Yahoo indices error: ${error.message}`);
+      return [];
     }
-    return FALLBACK_INDICES;
   }
 
   static getSymbolToSector() {
@@ -390,19 +452,112 @@ class YahooProvider {
     return map;
   }
 
+  // Wait for initialization to complete
+  static async waitForInit() {
+    if (isInitialized) return true;
+    if (initPromise) {
+      await initPromise;
+    }
+    return isInitialized;
+  }
+
+  // Check if data is ready
+  static isReady() {
+    return isInitialized && cachedStocks && cachedStocks.length > 0;
+  }
+
+  // Get initialization status
+  static getStatus() {
+    return {
+      isInitialized,
+      symbolsCount: TRACKED_SYMBOLS.length,
+      stocksLoaded: cachedStocks?.length || 0,
+      lastFetchTime: lastFetchTime ? new Date(lastFetchTime).toISOString() : null
+    };
+  }
+
+  // Force refresh data
+  static async forceRefresh() {
+    logger.info('Force refreshing stock data...');
+    cachedStocks = null;
+    lastFetchTime = 0;
+    isFirstBuildDone = false;
+    
+    // Retry fetching symbols if we don't have any
+    if (TRACKED_SYMBOLS.length === 0) {
+      try {
+        await fetchTrackedSymbols();
+      } catch (e) {
+        logger.error(`Force refresh - symbol fetch failed: ${e.message}`);
+      }
+    }
+    
+    // Fetch stock data
+    try {
+      await fetchAllStocks();
+      return { success: true, stocksLoaded: cachedStocks?.length || 0 };
+    } catch (e) {
+      logger.error(`Force refresh - stock fetch failed: ${e.message}`);
+      return { success: false, error: e.message };
+    }
+  }
+
 }
 
 async function init() {
+  logger.info('Initializing Yahoo Finance provider...');
+  
   const sectorLoaded = loadSectorMapFromDisk();
-  await fetchTrackedSymbols();
-  await fetchAllStocks();
-  if (!sectorLoaded) {
-    const activeSymbols = (cachedStocks || []).map(s => s.symbol);
-    await buildSectorMap(activeSymbols);
+  
+  // If sector map was loaded, we have symbols from previous run
+  if (sectorLoaded && TRACKED_SYMBOLS.length > 0) {
+    logger.info(`Using ${TRACKED_SYMBOLS.length} symbols from cached sector map`);
   }
+  
+  // Fetch symbols from NSE with retry logic
+  let nseRetries = 3;
+  while (nseRetries > 0 && TRACKED_SYMBOLS.length === 0) {
+    try {
+      await fetchTrackedSymbols();
+      if (TRACKED_SYMBOLS.length > 0) break;
+    } catch (e) {
+      nseRetries--;
+      if (nseRetries > 0) {
+        logger.warn(`NSE fetch failed, ${nseRetries} retries remaining. Waiting 5s...`);
+        await new Promise(res => setTimeout(res, 5000));
+      }
+    }
+  }
+  
+  if (TRACKED_SYMBOLS.length === 0) {
+    logger.error('CRITICAL: No symbols available - NSE fetch failed and no cached data');
+    isInitialized = true; // Mark as initialized even on failure so server doesn't hang
+    return;
+  }
+  
+  // Fetch stock data from Yahoo Finance
+  try {
+    await fetchAllStocks();
+    logger.info(`Initial stock fetch complete: ${cachedStocks?.length || 0} stocks loaded`);
+  } catch (e) {
+    logger.error(`Initial stock fetch failed: ${e.message}`);
+  }
+  
+  // Build sector map if not loaded from disk
+  if (!sectorLoaded && cachedStocks && cachedStocks.length > 0) {
+    const activeSymbols = cachedStocks.map(s => s.symbol);
+    buildSectorMap(activeSymbols).catch(e => logger.warn(`Sector map build failed: ${e.message}`));
+  }
+  
+  isInitialized = true;
+  logger.info('Yahoo Finance provider initialization complete');
 }
 
-init().catch(e => logger.error(`Init error: ${e.message}`));
+// Create init promise that can be awaited
+initPromise = init().catch(e => {
+  logger.error(`Init error: ${e.message}`);
+  isInitialized = true; // Mark as initialized even on error
+});
 setInterval(async () => {
   await fetchTrackedSymbols();
   await fetchAllStocks();
