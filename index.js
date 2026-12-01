@@ -14,7 +14,7 @@ require('dotenv').config();
 const { connectDB, redis, logger } = require('./config/db');
 const errorHandler = require('./middleware/errorHandler');
 const MarketDataService = require('./services/marketDataService');
-const YahooProvider = require('./services/yahooProvider');
+const NseProvider = require('./services/nseProvider');
 const AlertEngine = require('./services/alertEngine');
 
 const app = express();
@@ -179,19 +179,19 @@ async function start() {
       logger.info('Stale market data caches flushed on startup');
     }).catch(() => {});
 
-    // Wait for Yahoo Finance data to initialize (with timeout)
+    // Wait for NSE data to initialize (with timeout)
     logger.info('Waiting for market data initialization...');
-    const initTimeout = 120000; // 2 minutes max wait
+    const initTimeout = 60000; // 1 minute max wait
     const startTime = Date.now();
     
     try {
       await Promise.race([
-        YahooProvider.waitForInit(),
+        NseProvider.waitForInit(),
         new Promise((_, reject) => setTimeout(() => reject(new Error('Init timeout')), initTimeout))
       ]);
       
-      const status = YahooProvider.getStatus();
-      logger.info(`Market data ready: ${status.stocksLoaded} stocks loaded in ${(Date.now() - startTime) / 1000}s`);
+      const status = NseProvider.getStatus();
+      logger.info(`Market data ready: ${status.stocksLoaded} stocks, ${status.indicesLoaded} indices loaded in ${(Date.now() - startTime) / 1000}s`);
     } catch (initErr) {
       logger.warn(`Market data init incomplete after ${initTimeout/1000}s: ${initErr.message}. Server will continue...`);
     }

@@ -1,13 +1,13 @@
 const express = require('express');
 const router = express.Router();
 const MarketDataService = require('../services/marketDataService');
-const YahooProvider = require('../services/yahooProvider');
+const NseProvider = require('../services/nseProvider');
 const { protect } = require('../middleware/auth');
 
 // GET /api/stocks/status - Check data loading status
 router.get('/status', async (req, res) => {
   try {
-    const status = YahooProvider.getStatus();
+    const status = NseProvider.getStatus();
     const quotes = await MarketDataService.getAllQuotes();
     const indices = await MarketDataService.getMarketIndices();
     res.json({
@@ -15,8 +15,8 @@ router.get('/status', async (req, res) => {
       data: {
         ...status,
         stocksAvailable: quotes.length,
-        indicesLoaded: indices.length,
-        isReady: YahooProvider.isReady(),
+        indicesAvailable: indices.length,
+        isReady: NseProvider.isReady(),
         timestamp: new Date().toISOString()
       }
     });
@@ -29,15 +29,15 @@ router.get('/status', async (req, res) => {
   }
 });
 
-// POST /api/stocks/refresh - Force refresh data (useful when production data is stale)
+// POST /api/stocks/refresh - Force refresh data
 router.post('/refresh', async (req, res) => {
   try {
-    const result = await YahooProvider.forceRefresh();
+    const result = await NseProvider.forceRefresh();
     res.json({
       success: result.success,
       data: result,
       message: result.success 
-        ? `Successfully refreshed ${result.stocksLoaded} stocks`
+        ? `Successfully refreshed ${result.stocksLoaded} stocks and ${result.indicesLoaded} indices`
         : `Refresh failed: ${result.error}`
     });
   } catch (error) {

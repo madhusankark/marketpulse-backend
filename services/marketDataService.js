@@ -1,4 +1,4 @@
-const YahooProvider = require('./yahooProvider');
+const NseProvider = require('./nseProvider');
 const { redis, logger } = require('../config/db');
 const config = require('../config/app');
 const axios = require('axios');
@@ -26,7 +26,7 @@ class MarketDataService {
     const cached = await safeCacheGet(`quote:${symbol}`);
     if (cached && cached.symbol) return cached;
 
-    const quote = await YahooProvider.getStockQuote(symbol);
+    const quote = await NseProvider.getStockQuote(symbol);
     if (quote) {
       await safeCacheSet(`quote:${symbol}`, config.quoteCacheTtl, quote);
       return quote;
@@ -38,7 +38,7 @@ class MarketDataService {
     const cached = await safeCacheGet('quotes:all');
     if (cached && Array.isArray(cached) && cached.length > 0) return cached;
 
-    const quotes = await YahooProvider.getMostActive();
+    const quotes = await NseProvider.getAllQuotes();
     if (quotes && quotes.length > 0) {
       await safeCacheSet('quotes:all', config.quotesAllCacheTtl, quotes);
     }
@@ -46,7 +46,7 @@ class MarketDataService {
   }
 
   static async searchStocks(query, limit = 20) {
-    const all = await YahooProvider.getMostActive();
+    const all = await NseProvider.getAllQuotes();
     if (!query || query.length < 1) {
       return all.slice(0, limit);
     }
@@ -81,7 +81,7 @@ class MarketDataService {
       const start = new Date();
       start.setDate(start.getDate() - days);
 
-      prices = await YahooProvider.getHistoricalData(symbol, start, end);
+      prices = await NseProvider.getHistoricalData(symbol, start, end);
       if (prices && prices.length > 0) {
         await safeCacheSet(cacheKey, config.historicalPricesCacheTtl, prices);
       }
@@ -99,7 +99,7 @@ class MarketDataService {
       if (last.toDateString() === now.toDateString()) return cached;
     }
 
-    const points = await YahooProvider.getIntradayData(symbol);
+    const points = await NseProvider.getIntradayData(symbol);
 
     if (points && points.length > 0) {
       await safeCacheSet(cacheKey, config.intradayCacheTtl, points);
@@ -111,7 +111,7 @@ class MarketDataService {
     const cached = await safeCacheGet('indices');
     if (cached && Array.isArray(cached) && cached.length > 0) return cached;
 
-    const results = await YahooProvider.getIndices();
+    const results = await NseProvider.getIndices();
     if (results && results.length > 0) {
       await safeCacheSet('indices', config.indicesCacheTtl, results);
       return results;
@@ -124,7 +124,7 @@ class MarketDataService {
     const cached = await safeCacheGet('sectors');
     if (cached) return cached;
 
-    const allStocks = await YahooProvider.warmCache();
+    const allStocks = await NseProvider.warmCache();
     if (!allStocks || allStocks.length === 0) return [];
 
     const sectorGroups = {};
@@ -173,54 +173,37 @@ class MarketDataService {
     const cached = await safeCacheGet('gainers');
     if (cached) return cached;
 
-    let all = [];
-    try {
-      const shockers = await YahooProvider.getPriceShockers();
-      if (shockers.gainers && shockers.gainers.length > 0) all.push(...shockers.gainers);
-    } catch (_) {}
-
-    if (all.length === 0) {
-      const stocks = await YahooProvider.getMostActive();
-      all.push(...stocks.filter(s => s.changePercent > 0));
+    const results = await NseProvider.getTopGainers(limit);
+    if (results && results.length > 0) {
+      await safeCacheSet('gainers', config.gainersCacheTtl, results);
     }
-
-    const results = all.sort((a, b) => b.changePercent - a.changePercent).slice(0, limit);
-    await safeCacheSet('gainers', config.gainersCacheTtl, results);
-    return results;
+    return results || [];
   }
 
   static async getTopLosers(limit = 10) {
     const cached = await safeCacheGet('losers');
     if (cached) return cached;
 
-    let all = [];
-    try {
-      const shockers = await YahooProvider.getPriceShockers();
-      if (shockers.losers && shockers.losers.length > 0) all.push(...shockers.losers);
-    } catch (_) {}
-
-    if (all.length === 0) {
-      const stocks = await YahooProvider.getMostActive();
-      all.push(...stocks.filter(s => s.changePercent < 0));
+    const results = await NseProvider.getTopLosers(limit);
+    if (results && results.length > 0) {
+      await safeCacheSet('losers', config.losersCacheTtl, results);
     }
-
-    const results = all.sort((a, b) => a.changePercent - b.changePercent).slice(0, limit);
-    await safeCacheSet('losers', config.losersCacheTtl, results);
-    return results;
+    return results || [];
   }
 
   static async getMostActive(limit = 10) {
     const cached = await safeCacheGet('most_active');
     if (cached) return cached;
 
-    const results = await YahooProvider.getMostActive();
-    const sliced = results.slice(0, limit);
-    await safeCacheSet('most_active', config.mostActiveCacheTtl, sliced);
-    return sliced;
+    const results = await NseProvider.getMostActive(limit);
+    if (results && results.length > 0) {
+      await safeCacheSet('most_active', config.mostActiveCacheTtl, results);
+    }
+    return results || [];
   }
 
   static async get52WeekHighLow() {
-    const quotes = await YahooProvider.getMostActive();
+    const quotes = await NseProvider.getAllQuotes();
     const results = [];
 
     for (const q of quotes) {
@@ -249,26 +232,26 @@ class MarketDataService {
   }
 
   static async getCategoryStocks(type) {
-    const all = await YahooProvider.getMostActive();
+    const all = await NseProvider.getAllQuotes();
     if (type === 'all') return all;
     return all.filter(s => MarketDataService.getStockCategory(s) === type);
   }
 
   static async getSectorStocks(sectorName) {
-    const all = await YahooProvider.getMostActive();
+    const all = await NseProvider.getAllQuotes();
     const name = sectorName.toUpperCase();
     return all.filter(s => (s.sector || '').toUpperCase() === name);
   }
 
   static async getAllSectors() {
-    const all = await YahooProvider.warmCache();
+    const all = await NseProvider.warmCache();
     if (!all || all.length === 0) return [];
     const names = [...new Set(all.map(s => s.sector).filter(Boolean))];
     return names.sort();
   }
 
   static async getFundamentals(symbol) {
-    return YahooProvider.getFundamentals(symbol);
+    return NseProvider.getFundamentals(symbol);
   }
 
   static async getStockNews(symbol) {
@@ -330,7 +313,7 @@ class MarketDataService {
   }
 
   static async screener(filters = {}) {
-    const all = await YahooProvider.warmCache();
+    const all = await NseProvider.warmCache();
     if (!all || all.length === 0) return [];
     let filtered = [...all];
     if (filters.sector) filtered = filtered.filter(s => (s.sector || '').toUpperCase() === filters.sector.toUpperCase());
@@ -351,7 +334,7 @@ class MarketDataService {
   }
 
   static async getSectorHeatmap() {
-    const all = await YahooProvider.warmCache();
+    const all = await NseProvider.warmCache();
     if (!all || all.length === 0) return [];
     const sectorMap = {};
     for (const stock of all) {
