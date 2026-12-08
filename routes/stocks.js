@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const MarketDataService = require('../services/marketDataService');
+const { redis } = require('../config/db');
 const { protect } = require('../middleware/auth');
 
 // GET /api/stocks/status - Check data loading status
@@ -35,6 +36,9 @@ router.post('/refresh', async (req, res) => {
   try {
     const provider = await MarketDataService.getProvider();
     const result = await provider.forceRefresh();
+    if (redis && typeof redis.del === 'function') {
+      await redis.del('sectors', 'quotes:all', 'indices', 'gainers', 'losers', 'most_active').catch(() => {});
+    }
     res.json({
       success: result.success,
       data: result,

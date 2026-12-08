@@ -180,6 +180,7 @@ class MarketDataService {
 
     const sectorGroups = {};
     for (const stock of allStocks) {
+      if ((stock.lastPrice || 0) <= 0) continue;
       const sector = stock.sector || 'Other';
       if (!sectorGroups[sector]) sectorGroups[sector] = [];
       sectorGroups[sector].push(stock);
@@ -192,17 +193,17 @@ class MarketDataService {
       const sortedGainers = [...sectorStocks].sort((a, b) => b.changePercent - a.changePercent);
       const sortedLosers = [...sectorStocks].sort((a, b) => a.changePercent - b.changePercent);
 
-      const changePercent = sectorStocks.length > 0
+      const rawChangePercent = sectorStocks.length > 0
         ? sectorStocks.reduce((s, v) => s + (v.changePercent || 0), 0) / sectorStocks.length
         : 0;
-      const change = sectorStocks.length > 0
+      const rawChange = sectorStocks.length > 0
         ? sectorStocks.reduce((s, v) => s + (v.change || 0), 0) / sectorStocks.length
         : 0;
 
       return {
         sector: sectorName,
-        changePercent,
-        change,
+        changePercent: Number(rawChangePercent.toFixed(2)),
+        change: Number(rawChange.toFixed(2)),
         stockCount: sectorStocks.length,
         advancing,
         declining,
@@ -212,6 +213,10 @@ class MarketDataService {
         stocks: sortedGainers.slice(0, 10),
         lastUpdated: new Date()
       };
+    }).sort((a, b) => {
+      if (a.sector === 'Other') return 1;
+      if (b.sector === 'Other') return -1;
+      return b.changePercent - a.changePercent;
     });
 
     if (sectors.length > 0) {
@@ -297,7 +302,7 @@ class MarketDataService {
     const provider = await this.getProvider();
     const all = await provider.getAllQuotes();
     const name = sectorName.toUpperCase();
-    return all.filter(s => (s.sector || '').toUpperCase() === name);
+    return all.filter(s => (s.sector || 'Other').toUpperCase() === name);
   }
 
   static async getAllSectors() {
@@ -373,7 +378,7 @@ class MarketDataService {
     const all = await provider.warmCache();
     if (!all || all.length === 0) return [];
     let filtered = [...all];
-    if (filters.sector) filtered = filtered.filter(s => (s.sector || '').toUpperCase() === filters.sector.toUpperCase());
+    if (filters.sector) filtered = filtered.filter(s => (s.sector || 'Other').toUpperCase() === filters.sector.toUpperCase());
     if (filters.price_min) filtered = filtered.filter(s => s.lastPrice >= Number(filters.price_min));
     if (filters.price_max) filtered = filtered.filter(s => s.lastPrice <= Number(filters.price_max));
     if (filters.change_min) filtered = filtered.filter(s => s.changePercent >= Number(filters.change_min));
@@ -391,30 +396,18 @@ class MarketDataService {
   }
 
   static async getSectorHeatmap() {
-    const provider = await this.getProvider();
-    const all = await provider.warmCache();
-    if (!all || all.length === 0) return [];
-    const sectorMap = {};
-    for (const stock of all) {
-      const sector = stock.sector || 'Other';
-      if (!sectorMap[sector]) sectorMap[sector] = { sector, stocks: [], totalChange: 0, advancing: 0, declining: 0 };
-      if (stock.lastPrice > 0) {
-        sectorMap[sector].stocks.push(stock);
-        sectorMap[sector].totalChange += stock.changePercent || 0;
-        if ((stock.changePercent || 0) > 0) sectorMap[sector].advancing++;
-        else if ((stock.changePercent || 0) < 0) sectorMap[sector].declining++;
-      }
-    }
-    return Object.values(sectorMap)
-      .filter(s => s.stocks.length >= 2)
+    const sectors = await this.getSectorPerformance();
+    return sectors
+      .filter(s => s.stockCount >= 2)
       .map(s => ({
-        sector: s.sector, stockCount: s.stocks.length,
-        avgChange: s.totalChange / s.stocks.length,
-        advancing: s.advancing, declining: s.declining,
-        topGainer: s.stocks.sort((a, b) => (b.changePercent || 0) - (a.changePercent || 0))[0]?.symbol || '',
-        topLoser: s.stocks.sort((a, b) => (a.changePercent || 0) - (b.changePercent || 0))[0]?.symbol || ''
-      }))
-      .sort((a, b) => b.avgChange - a.avgChange);
+        sector: s.sector,
+        stockCount: s.stockCount,
+        avgChange: s.changePercent,
+        advancing: s.advancing,
+        declining: s.declining,
+        topGainer: s.topGainer?.symbol || '',
+        topLoser: s.topLoser?.symbol || ''
+      }));
   }
 
   // Get current provider info

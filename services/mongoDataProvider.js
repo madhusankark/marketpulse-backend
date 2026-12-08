@@ -10,6 +10,7 @@
 
 const mongoose = require('mongoose');
 const { logger } = require('../config/db');
+const { resolveSector, getSectorMap } = require('./sectorMap');
 
 // MongoDB connection string from environment
 const MONGODB_URI = process.env.MONGODB_URI || process.env.MONGO_URI || '';
@@ -297,7 +298,7 @@ class MongoDataProvider {
       symbol: stock.symbol,
       name: stock.name || stock.symbol,
       exchange: stock.exchange || 'NSE',
-      sector: stock.sector || '',
+      sector: resolveSector(stock.symbol, stock.sector),
       lastPrice: Number(stock.lastPrice) || 0,
       previousClose: Number(stock.previousClose) || 0,
       open: Number(stock.open) || 0,
@@ -350,7 +351,7 @@ class MongoDataProvider {
 
   // Get sector map
   static getSymbolToSector() {
-    const map = {};
+    const map = { ...getSectorMap() };
     cachedStocks.forEach(s => {
       if (s.sector) map[s.symbol] = s.sector;
     });

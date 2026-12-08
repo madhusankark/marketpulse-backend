@@ -3,11 +3,15 @@ const { logger } = require('../config/db');
 const config = require('../config/app');
 const fs = require('fs');
 const path = require('path');
+const https = require('https');
+const { resolveSector } = require('./sectorMap');
 
 // Initialize NSE India client
 const nseIndia = new NseIndia();
 
 const SECTOR_MAP_PATH = path.join(__dirname, '..', 'data', 'sector-map.json');
+const STOCKS_DATA_PATH = path.join(__dirname, '..', 'data', 'stocks-data.json');
+const INDICES_DATA_PATH = path.join(__dirname, '..', 'data', 'indices-data.json');
 
 // Cache variables
 let cachedStocks = null;
@@ -18,6 +22,7 @@ let lastStocksFetchTime = 0;
 let lastIndicesFetchTime = 0;
 let isInitialized = false;
 let initPromise = null;
+let nseBlocked = false;
 
 // Cache TTLs (in milliseconds)
 const STOCKS_CACHE_TTL = 5 * 60 * 1000;  // 5 minutes
@@ -59,7 +64,7 @@ function normalizeStockData(stock, symbol = null) {
     symbol: sym,
     name: stock.companyName || stock.name || stock.symbol || sym,
     exchange: 'NSE',
-    sector: SYMBOL_TO_SECTOR[sym] || stock.sector || stock.meta?.industry || '',
+    sector: SYMBOL_TO_SECTOR[sym] || resolveSector(sym, stock.sector || stock.meta?.industry),
     lastPrice: Number(price) || 0,
     previousClose: Number(prevClose) || 0,
     open: stock.open || stock.opn || Number(price) || 0,
