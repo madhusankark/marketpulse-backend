@@ -4,8 +4,8 @@
  * Reads stock data from MongoDB Atlas.
  * Data is pushed by a local script (dataSync.js) that fetches from NSE.
  * 
- * This works from any cloud server because it reads from a database,
- * not directly from NSE (which blocks cloud IPs).
+ * Uses separate collections (MarketStock, MarketIndex) to avoid conflicts
+ * with existing Stock model used for user portfolios.
  */
 
 const mongoose = require('mongoose');
@@ -14,8 +14,8 @@ const { logger } = require('../config/db');
 // MongoDB connection string from environment
 const MONGODB_URI = process.env.MONGODB_URI || process.env.MONGO_URI || '';
 
-// Define schemas for market data
-const stockSchema = new mongoose.Schema({
+// Define schemas for market data - using different collection names to avoid conflicts
+const marketStockSchema = new mongoose.Schema({
   symbol: { type: String, required: true, unique: true, index: true },
   name: String,
   exchange: { type: String, default: 'NSE' },
@@ -33,9 +33,9 @@ const stockSchema = new mongoose.Schema({
   yearLow: Number,
   vwap: Number,
   lastUpdated: { type: Date, default: Date.now }
-}, { timestamps: true });
+}, { timestamps: true, collection: 'marketstocks' });
 
-const indexSchema = new mongoose.Schema({
+const marketIndexSchema = new mongoose.Schema({
   symbol: { type: String, required: true, unique: true, index: true },
   name: String,
   exchange: { type: String, default: 'NSE' },
@@ -50,18 +50,29 @@ const indexSchema = new mongoose.Schema({
   changePercent: Number,
   volume: Number,
   lastUpdated: { type: Date, default: Date.now }
-}, { timestamps: true });
+}, { timestamps: true, collection: 'marketindices' });
 
 const marketMetaSchema = new mongoose.Schema({
   key: { type: String, required: true, unique: true },
   value: mongoose.Schema.Types.Mixed,
   updatedAt: { type: Date, default: Date.now }
-});
+}, { collection: 'marketmeta' });
 
 // Models - check if they already exist to avoid OverwriteModelError
-const Stock = mongoose.models.Stock || mongoose.model('Stock', stockSchema);
-const Index = mongoose.models.Index || mongoose.model('Index', indexSchema);
-const MarketMeta = mongoose.models.MarketMeta || mongoose.model('MarketMeta', marketMetaSchema);
+let MarketStock, MarketIndex, MarketMeta;
+
+function getModels() {
+  if (!MarketStock) {
+    MarketStock = mongoose.models.MarketStock || mongoose.model('MarketStock', marketStockSchema);
+  }
+  if (!MarketIndex) {
+    MarketIndex = mongoose.models.MarketIndex || mongoose.model('MarketIndex', marketIndexSchema);
+  }
+  if (!MarketMeta) {
+    MarketMeta = mongoose.models.MarketMeta || mongoose.model('MarketMeta', marketMetaSchema);
+  }
+  return { MarketStock, MarketIndex, MarketMeta };
+}
 
 // Cache variables
 let cachedStocks = [];
@@ -82,22 +93,38 @@ class MongoDataProvider {
   }
 
   static async connect() {
-    if (isConnected || !this.isConfigured()) return isConnected;
+    if (isConnected) return true;
+    if (!this.isConfigured()) return false;
 
     try {
       // Check if already connected via main app
       if (mongoose.connection.readyState === 1) {
         isConnected = true;
+        getModels(); // Initialize models
         logger.info('MongoDB already connected (via main app)');
         return true;
       }
 
-      await mongoose.connect(MONGODB_URI);
-      isConnected = true;
-      logger.info('MongoDB connected for market data');
-      return true;
+      // If not connected, the main app should handle connection
+      // Just wait for it
+      if (mongoose.connection.readyState === 2) {
+        // Connecting...
+        await new Promise(resolve => {
+          mongoose.connection.once('connected', resolve);
+          setTimeout(resolve, 5000); // Timeout after 5s
+        });
+      }
+
+      if (mongoose.connection.readyState === 1) {
+        isConnected = true;
+        getModels();
+        logger.info('MongoDB connected for market data');
+        return true;
+      }
+
+      return false;
     } catch (error) {
-      logger.error(`MongoDB connection failed: ${error.message}`);
+      logger.error(`MongoDB connection check failed: ${error.message}`);
       return false;
     }
   }
@@ -107,10 +134,11 @@ class MongoDataProvider {
     if (!isConnected) await this.connect();
     if (!isConnected) return null;
 
+    const { MarketStock } = getModels();
     const sym = symbol.toUpperCase().replace('-EQ', '').replace('.NS', '');
     
     try {
-      const stock = await Stock.findOne({ symbol: sym }).lean();
+      const stock = await MarketStock.findOne({ symbol: sym }).lean();
       return stock ? this.normalizeStock(stock) : null;
     } catch (error) {
       logger.error(`getStockQuote error for ${sym}: ${error.message}`);
@@ -130,8 +158,10 @@ class MongoDataProvider {
     if (!isConnected) await this.connect();
     if (!isConnected) return cachedStocks;
 
+    const { MarketStock } = getModels();
+
     try {
-      const stocks = await Stock.find({}).lean();
+      const stocks = await MarketStock.find({}).lean();
       
       if (stocks && stocks.length > 0) {
         cachedStocks = stocks.map(s => this.normalizeStock(s));
@@ -158,8 +188,10 @@ class MongoDataProvider {
     if (!isConnected) await this.connect();
     if (!isConnected) return cachedIndices;
 
+    const { MarketIndex } = getModels();
+
     try {
-      const indices = await Index.find({}).lean();
+      const indices = await MarketIndex.find({}).lean();
       
       if (indices && indices.length > 0) {
         cachedIndices = indices.map(i => this.normalizeIndex(i));
@@ -221,8 +253,6 @@ class MongoDataProvider {
 
   // Get historical data (not stored in this simple setup)
   static async getHistoricalData(symbol, start, end) {
-    // Historical data would need a separate collection
-    // For now, return empty - can be extended later
     return [];
   }
 
@@ -377,6 +407,8 @@ class MongoDataProvider {
     if (!isConnected) await this.connect();
     if (!isConnected) return null;
 
+    const { MarketMeta } = getModels();
+
     try {
       const meta = await MarketMeta.findOne({ key: 'lastSync' }).lean();
       return meta ? meta.value : null;
@@ -386,30 +418,29 @@ class MongoDataProvider {
   }
 }
 
-// Initialize
+// Initialize - don't auto-init, let the main app connect first
 async function init() {
-  if (!MongoDataProvider.isConfigured()) {
-    logger.warn('MongoDB URI not configured for market data');
-    isInitialized = true;
-    return;
-  }
-
   logger.info('Initializing MongoDB data provider...');
   
-  try {
-    await MongoDataProvider.connect();
-    
-    if (isConnected) {
-      await MongoDataProvider.getIndices();
-      await MongoDataProvider.getAllQuotes();
-      logger.info(`MongoDB provider initialized. Stocks: ${cachedStocks.length}, Indices: ${cachedIndices.length}`);
+  // Wait a bit for main app to establish connection
+  setTimeout(async () => {
+    try {
+      await MongoDataProvider.connect();
+      
+      if (isConnected) {
+        await MongoDataProvider.getIndices();
+        await MongoDataProvider.getAllQuotes();
+        logger.info(`MongoDB provider ready. Stocks: ${cachedStocks.length}, Indices: ${cachedIndices.length}`);
+      } else {
+        logger.warn('MongoDB not connected - will use NSE provider as fallback');
+      }
+      
+      isInitialized = true;
+    } catch (error) {
+      logger.error(`MongoDB provider init error: ${error.message}`);
+      isInitialized = true;
     }
-    
-    isInitialized = true;
-  } catch (error) {
-    logger.error(`MongoDB provider init error: ${error.message}`);
-    isInitialized = true;
-  }
+  }, 2000);
 }
 
 init();
