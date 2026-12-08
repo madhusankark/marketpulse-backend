@@ -1,22 +1,23 @@
 const express = require('express');
 const router = express.Router();
 const MarketDataService = require('../services/marketDataService');
-const NseProvider = require('../services/nseProvider');
 const { protect } = require('../middleware/auth');
 
 // GET /api/stocks/status - Check data loading status
 router.get('/status', async (req, res) => {
   try {
-    const status = NseProvider.getStatus();
+    const providerInfo = await MarketDataService.getProviderInfo();
     const quotes = await MarketDataService.getAllQuotes();
     const indices = await MarketDataService.getMarketIndices();
     res.json({
       success: true,
       data: {
-        ...status,
+        provider: providerInfo.name,
+        providerStatus: providerInfo.status,
+        lastSync: providerInfo.lastSync,
         stocksAvailable: quotes.length,
         indicesAvailable: indices.length,
-        isReady: NseProvider.isReady(),
+        isReady: quotes.length > 0,
         timestamp: new Date().toISOString()
       }
     });
@@ -29,10 +30,11 @@ router.get('/status', async (req, res) => {
   }
 });
 
-// POST /api/stocks/refresh - Force refresh data
+// POST /api/stocks/refresh - Force refresh data (for MongoDB provider, this re-reads from DB)
 router.post('/refresh', async (req, res) => {
   try {
-    const result = await NseProvider.forceRefresh();
+    const provider = await MarketDataService.getProvider();
+    const result = await provider.forceRefresh();
     res.json({
       success: result.success,
       data: result,

@@ -1,7 +1,46 @@
+/**
+ * Market Data Service
+ * 
+ * Uses MongoDB as the primary data source (populated by local dataSync.js script).
+ * Falls back to NSE provider for local development.
+ */
+
+const MongoDataProvider = require('./mongoDataProvider');
 const NseProvider = require('./nseProvider');
 const { redis, logger } = require('../config/db');
 const config = require('../config/app');
 const axios = require('axios');
+
+// Determine which provider to use
+// MongoDB is primary (works from cloud), NSE is fallback (works locally)
+async function getProvider() {
+  // Check if MongoDB has data
+  if (MongoDataProvider.isConfigured()) {
+    await MongoDataProvider.connect();
+    const stocks = await MongoDataProvider.getAllQuotes();
+    if (stocks && stocks.length > 0) {
+      logger.info(`Using MongoDB provider (${stocks.length} stocks available)`);
+      return MongoDataProvider;
+    }
+  }
+  
+  logger.info('MongoDB empty or not configured, using NSE provider');
+  return NseProvider;
+}
+
+// Initialize provider
+let Provider = NseProvider; // Default
+let providerInitialized = false;
+
+async function initProvider() {
+  if (providerInitialized) return Provider;
+  Provider = await getProvider();
+  providerInitialized = true;
+  return Provider;
+}
+
+// Auto-init on first call
+initProvider().catch(err => logger.error(`Provider init error: ${err.message}`));
 
 async function safeCacheGet(key) {
   try {
@@ -22,11 +61,17 @@ async function safeCacheSet(key, ttl, data) {
 
 class MarketDataService {
 
+  static async getProvider() {
+    if (!providerInitialized) await initProvider();
+    return Provider;
+  }
+
   static async getLiveQuote(symbol) {
     const cached = await safeCacheGet(`quote:${symbol}`);
     if (cached && cached.symbol) return cached;
 
-    const quote = await NseProvider.getStockQuote(symbol);
+    const provider = await this.getProvider();
+    const quote = await provider.getStockQuote(symbol);
     if (quote) {
       await safeCacheSet(`quote:${symbol}`, config.quoteCacheTtl, quote);
       return quote;
@@ -38,7 +83,8 @@ class MarketDataService {
     const cached = await safeCacheGet('quotes:all');
     if (cached && Array.isArray(cached) && cached.length > 0) return cached;
 
-    const quotes = await NseProvider.getAllQuotes();
+    const provider = await this.getProvider();
+    const quotes = await provider.getAllQuotes();
     if (quotes && quotes.length > 0) {
       await safeCacheSet('quotes:all', config.quotesAllCacheTtl, quotes);
     }
@@ -46,7 +92,8 @@ class MarketDataService {
   }
 
   static async searchStocks(query, limit = 20) {
-    const all = await NseProvider.getAllQuotes();
+    const provider = await this.getProvider();
+    const all = await provider.getAllQuotes();
     if (!query || query.length < 1) {
       return all.slice(0, limit);
     }
@@ -81,7 +128,8 @@ class MarketDataService {
       const start = new Date();
       start.setDate(start.getDate() - days);
 
-      prices = await NseProvider.getHistoricalData(symbol, start, end);
+      const provider = await this.getProvider();
+      prices = await provider.getHistoricalData(symbol, start, end);
       if (prices && prices.length > 0) {
         await safeCacheSet(cacheKey, config.historicalPricesCacheTtl, prices);
       }
@@ -99,7 +147,8 @@ class MarketDataService {
       if (last.toDateString() === now.toDateString()) return cached;
     }
 
-    const points = await NseProvider.getIntradayData(symbol);
+    const provider = await this.getProvider();
+    const points = await provider.getIntradayData(symbol);
 
     if (points && points.length > 0) {
       await safeCacheSet(cacheKey, config.intradayCacheTtl, points);
@@ -111,7 +160,8 @@ class MarketDataService {
     const cached = await safeCacheGet('indices');
     if (cached && Array.isArray(cached) && cached.length > 0) return cached;
 
-    const results = await NseProvider.getIndices();
+    const provider = await this.getProvider();
+    const results = await provider.getIndices();
     if (results && results.length > 0) {
       await safeCacheSet('indices', config.indicesCacheTtl, results);
       return results;
@@ -124,7 +174,8 @@ class MarketDataService {
     const cached = await safeCacheGet('sectors');
     if (cached) return cached;
 
-    const allStocks = await NseProvider.warmCache();
+    const provider = await this.getProvider();
+    const allStocks = await provider.warmCache();
     if (!allStocks || allStocks.length === 0) return [];
 
     const sectorGroups = {};
@@ -173,7 +224,8 @@ class MarketDataService {
     const cached = await safeCacheGet('gainers');
     if (cached) return cached;
 
-    const results = await NseProvider.getTopGainers(limit);
+    const provider = await this.getProvider();
+    const results = await provider.getTopGainers(limit);
     if (results && results.length > 0) {
       await safeCacheSet('gainers', config.gainersCacheTtl, results);
     }
@@ -184,7 +236,8 @@ class MarketDataService {
     const cached = await safeCacheGet('losers');
     if (cached) return cached;
 
-    const results = await NseProvider.getTopLosers(limit);
+    const provider = await this.getProvider();
+    const results = await provider.getTopLosers(limit);
     if (results && results.length > 0) {
       await safeCacheSet('losers', config.losersCacheTtl, results);
     }
@@ -195,7 +248,8 @@ class MarketDataService {
     const cached = await safeCacheGet('most_active');
     if (cached) return cached;
 
-    const results = await NseProvider.getMostActive(limit);
+    const provider = await this.getProvider();
+    const results = await provider.getMostActive(limit);
     if (results && results.length > 0) {
       await safeCacheSet('most_active', config.mostActiveCacheTtl, results);
     }
@@ -203,7 +257,8 @@ class MarketDataService {
   }
 
   static async get52WeekHighLow() {
-    const quotes = await NseProvider.getAllQuotes();
+    const provider = await this.getProvider();
+    const quotes = await provider.getAllQuotes();
     const results = [];
 
     for (const q of quotes) {
@@ -232,26 +287,30 @@ class MarketDataService {
   }
 
   static async getCategoryStocks(type) {
-    const all = await NseProvider.getAllQuotes();
+    const provider = await this.getProvider();
+    const all = await provider.getAllQuotes();
     if (type === 'all') return all;
     return all.filter(s => MarketDataService.getStockCategory(s) === type);
   }
 
   static async getSectorStocks(sectorName) {
-    const all = await NseProvider.getAllQuotes();
+    const provider = await this.getProvider();
+    const all = await provider.getAllQuotes();
     const name = sectorName.toUpperCase();
     return all.filter(s => (s.sector || '').toUpperCase() === name);
   }
 
   static async getAllSectors() {
-    const all = await NseProvider.warmCache();
+    const provider = await this.getProvider();
+    const all = await provider.warmCache();
     if (!all || all.length === 0) return [];
     const names = [...new Set(all.map(s => s.sector).filter(Boolean))];
     return names.sort();
   }
 
   static async getFundamentals(symbol) {
-    return NseProvider.getFundamentals(symbol);
+    const provider = await this.getProvider();
+    return provider.getFundamentals(symbol);
   }
 
   static async getStockNews(symbol) {
@@ -281,9 +340,6 @@ class MarketDataService {
       const prices = await this.getHistoricalPrices(symbol, period);
       if (!prices || prices.length < 20) return null;
       const closes = prices.map(p => p.close);
-      const highs = prices.map(p => p.high);
-      const lows = prices.map(p => p.low);
-      const volumes = prices.map(p => p.volume || 0);
       const sma = (arr, p) => { const r = []; for (let i = 0; i < arr.length; i++) { if (i < p - 1) { r.push(null); } else { r.push(arr.slice(i - p + 1, i + 1).reduce((a, b) => a + b, 0) / p); } } return r; };
       const ema = (arr, p) => { const k = 2 / (p + 1); const r = [arr[0]]; for (let i = 1; i < arr.length; i++) { r.push(arr[i] * k + r[i - 1] * (1 - k)); } return r; };
       const rsi = (arr, p = 14) => {
@@ -313,7 +369,8 @@ class MarketDataService {
   }
 
   static async screener(filters = {}) {
-    const all = await NseProvider.warmCache();
+    const provider = await this.getProvider();
+    const all = await provider.warmCache();
     if (!all || all.length === 0) return [];
     let filtered = [...all];
     if (filters.sector) filtered = filtered.filter(s => (s.sector || '').toUpperCase() === filters.sector.toUpperCase());
@@ -334,7 +391,8 @@ class MarketDataService {
   }
 
   static async getSectorHeatmap() {
-    const all = await NseProvider.warmCache();
+    const provider = await this.getProvider();
+    const all = await provider.warmCache();
     if (!all || all.length === 0) return [];
     const sectorMap = {};
     for (const stock of all) {
@@ -357,6 +415,16 @@ class MarketDataService {
         topLoser: s.stocks.sort((a, b) => (a.changePercent || 0) - (b.changePercent || 0))[0]?.symbol || ''
       }))
       .sort((a, b) => b.avgChange - a.avgChange);
+  }
+
+  // Get current provider info
+  static async getProviderInfo() {
+    const provider = await this.getProvider();
+    return {
+      name: provider === MongoDataProvider ? 'MongoDB' : 'NSE Direct',
+      status: provider.getStatus(),
+      lastSync: provider === MongoDataProvider ? await MongoDataProvider.getLastSyncTime() : null
+    };
   }
 }
 
