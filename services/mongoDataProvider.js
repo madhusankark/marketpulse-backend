@@ -310,6 +310,8 @@ class MongoDataProvider {
       turnover: stock.turnover || null,
       yearHigh: stock.yearHigh || null,
       yearLow: stock.yearLow || null,
+      week52High: stock.week52High || stock.yearHigh || null,
+      week52Low: stock.week52Low || stock.yearLow || null,
       vwap: stock.vwap || null,
       lastUpdated: stock.lastUpdated || stock.updatedAt || new Date().toISOString()
     };
@@ -415,6 +417,77 @@ class MongoDataProvider {
       return meta ? meta.value : null;
     } catch (error) {
       return null;
+    }
+  }
+
+  // Age (ms) of the freshest stock record in memory/DB
+  static getNewestStockAgeMs() {
+    if (!cachedStocks || cachedStocks.length === 0) return Infinity;
+    let newest = 0;
+    for (const s of cachedStocks) {
+      const t = s.lastUpdated ? new Date(s.lastUpdated).getTime() : 0;
+      if (t > newest) newest = t;
+    }
+    return newest > 0 ? Math.max(0, Date.now() - newest) : Infinity;
+  }
+
+  // Persist refreshed quotes back to MongoDB and update in-memory cache
+  static async bulkUpdateQuotes(quotes) {
+    if (!Array.isArray(quotes) || quotes.length === 0) return 0;
+    if (!isConnected) await this.connect();
+    if (!isConnected) return 0;
+
+    const { MarketStock, MarketMeta } = getModels();
+    try {
+      const ops = quotes.map(q => ({
+        updateOne: {
+          filter: { symbol: q.symbol },
+          update: {
+            $set: {
+              name: q.name,
+              sector: q.sector,
+              lastPrice: q.lastPrice,
+              previousClose: q.previousClose,
+              open: q.open,
+              dayHigh: q.dayHigh,
+              dayLow: q.dayLow,
+              change: q.change,
+              changePercent: q.changePercent,
+              volume: q.volume,
+              turnover: q.turnover,
+              yearHigh: q.yearHigh,
+              yearLow: q.yearLow,
+              vwap: q.vwap,
+              lastUpdated: new Date(q.lastUpdated || Date.now())
+            }
+          },
+          upsert: true
+        }
+      }));
+      await MarketStock.bulkWrite(ops, { ordered: false });
+
+      await MarketMeta.updateOne(
+        { key: 'lastSync' },
+        {
+          $set: {
+            value: {
+              timestamp: new Date(),
+              stockCount: quotes.length,
+              source: 'Yahoo Finance',
+              syncedFrom: 'server'
+            },
+            updatedAt: new Date()
+          }
+        },
+        { upsert: true }
+      ).catch(() => {});
+
+      this.invalidateCache();
+      await this.getAllQuotes();
+      return quotes.length;
+    } catch (error) {
+      logger.error(`bulkUpdateQuotes error: ${error.message}`);
+      return 0;
     }
   }
 }

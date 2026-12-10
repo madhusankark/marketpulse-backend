@@ -31,9 +31,10 @@ router.get('/status', async (req, res) => {
   }
 });
 
-// POST /api/stocks/refresh - Force refresh data (for MongoDB provider, this re-reads from DB)
+// POST /api/stocks/refresh - Force refresh data (re-reads DB and syncs latest quotes from Yahoo)
 router.post('/refresh', async (req, res) => {
   try {
+    const yahooResult = await MarketDataService.refreshFromYahoo({ force: true });
     const provider = await MarketDataService.getProvider();
     const result = await provider.forceRefresh();
     if (redis && typeof redis.del === 'function') {
@@ -41,7 +42,7 @@ router.post('/refresh', async (req, res) => {
     }
     res.json({
       success: result.success,
-      data: result,
+      data: { ...result, yahooRefreshed: yahooResult?.refreshed || 0 },
       message: result.success 
         ? `Successfully refreshed ${result.stocksLoaded} stocks and ${result.indicesLoaded} indices`
         : `Refresh failed: ${result.error}`

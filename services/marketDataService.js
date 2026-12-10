@@ -7,6 +7,7 @@
 
 const MongoDataProvider = require('./mongoDataProvider');
 const NseProvider = require('./nseProvider');
+const YahooClient = require('./yahooClient');
 const { redis, logger } = require('../config/db');
 const config = require('../config/app');
 const axios = require('axios');
@@ -40,7 +41,16 @@ async function initProvider() {
 }
 
 // Auto-init on first call
-initProvider().catch(err => logger.error(`Provider init error: ${err.message}`));
+initProvider()
+  .then(prov => {
+    if (prov === MongoDataProvider) {
+      if (MongoDataProvider.getNewestStockAgeMs() > YAHOO_BULK_REFRESH_INTERVAL) {
+        setTimeout(() => MarketDataService.triggerBackgroundYahooRefresh(), 15000).unref();
+      }
+      setInterval(() => MarketDataService.triggerBackgroundYahooRefresh(), YAHOO_BULK_REFRESH_INTERVAL).unref();
+    }
+  })
+  .catch(err => logger.error(`Provider init error: ${err.message}`));
 
 async function safeCacheGet(key) {
   try {
@@ -59,6 +69,17 @@ async function safeCacheSet(key, ttl, data) {
   } catch (_) {}
 }
 
+async function safeCacheDel(...keys) {
+  try {
+    if (!redis || typeof redis.del !== 'function') return;
+    await redis.del(...keys);
+  } catch (_) {}
+}
+
+let yahooRefreshPromise = null;
+let lastYahooRefreshAt = 0;
+const YAHOO_BULK_REFRESH_INTERVAL = 15 * 60 * 1000; // 15 minutes
+
 class MarketDataService {
 
   static async getProvider() {
@@ -67,26 +88,90 @@ class MarketDataService {
   }
 
   static async getLiveQuote(symbol) {
-    const cached = await safeCacheGet(`quote:${symbol}`);
+    const sym = String(symbol || '').trim().toUpperCase().replace(/(\.NS|\.BO|-EQ)$/i, '');
+    if (!sym) return null;
+
+    const cached = await safeCacheGet(`quote:${sym}`);
     if (cached && cached.symbol) return cached;
 
     const provider = await this.getProvider();
-    const quote = await provider.getStockQuote(symbol);
+    const dbQuote = await provider.getStockQuote(sym).catch(() => null);
+    const liveQuote = await YahooClient.getLiveQuote(sym, dbQuote?.sector || '');
+
+    const quote = liveQuote
+      ? {
+          ...dbQuote,
+          ...liveQuote,
+          sector: liveQuote.sector || dbQuote?.sector || ''
+        }
+      : dbQuote;
+
     if (quote) {
-      await safeCacheSet(`quote:${symbol}`, config.quoteCacheTtl, quote);
+      await safeCacheSet(`quote:${sym}`, config.quoteCacheTtl, quote);
       return quote;
     }
     return null;
   }
 
+  static triggerBackgroundYahooRefresh() {
+    if (yahooRefreshPromise) return;
+    if (Date.now() - lastYahooRefreshAt < YAHOO_BULK_REFRESH_INTERVAL) return;
+    this.refreshFromYahoo().catch(err =>
+      logger.warn(`Background Yahoo refresh error: ${err.message}`)
+    );
+  }
+
+  static async refreshFromYahoo({ force = false } = {}) {
+    if (yahooRefreshPromise) return yahooRefreshPromise;
+    if (!force && Date.now() - lastYahooRefreshAt < YAHOO_BULK_REFRESH_INTERVAL) {
+      return { refreshed: 0, skipped: true };
+    }
+
+    yahooRefreshPromise = (async () => {
+      try {
+        const provider = await this.getProvider();
+        if (provider !== MongoDataProvider) {
+          return { refreshed: 0, skipped: true };
+        }
+        const symbols = await MongoDataProvider.getAllSymbols();
+        if (!symbols || symbols.length === 0) return { refreshed: 0 };
+
+        logger.info(`Refreshing ${symbols.length} MongoDB quotes from Yahoo Finance...`);
+        const freshQuotes = await YahooClient.getBatchQuotes(symbols, { batchSize: 100, delayMs: 250 });
+        if (freshQuotes.length > 0) {
+          const updated = await MongoDataProvider.bulkUpdateQuotes(freshQuotes);
+          await safeCacheDel('quotes:all', 'sectors', 'gainers', 'losers', 'most_active');
+          lastYahooRefreshAt = Date.now();
+          logger.info(`Refreshed ${updated} MongoDB stock quotes from Yahoo Finance`);
+          return { refreshed: updated };
+        }
+        lastYahooRefreshAt = Date.now();
+        return { refreshed: 0 };
+      } finally {
+        yahooRefreshPromise = null;
+      }
+    })();
+
+    return yahooRefreshPromise;
+  }
+
   static async getAllQuotes() {
     const cached = await safeCacheGet('quotes:all');
-    if (cached && Array.isArray(cached) && cached.length > 0) return cached;
+    if (cached && Array.isArray(cached) && cached.length > 0) {
+      const provider = await this.getProvider();
+      if (provider === MongoDataProvider && MongoDataProvider.getNewestStockAgeMs() > YAHOO_BULK_REFRESH_INTERVAL) {
+        this.triggerBackgroundYahooRefresh();
+      }
+      return cached;
+    }
 
     const provider = await this.getProvider();
     const quotes = await provider.getAllQuotes();
     if (quotes && quotes.length > 0) {
       await safeCacheSet('quotes:all', config.quotesAllCacheTtl, quotes);
+      if (provider === MongoDataProvider && MongoDataProvider.getNewestStockAgeMs() > YAHOO_BULK_REFRESH_INTERVAL) {
+        this.triggerBackgroundYahooRefresh();
+      }
     }
     return quotes || [];
   }
@@ -117,7 +202,8 @@ class MarketDataService {
   }
 
   static async getHistoricalPrices(symbol, days = 90) {
-    const cacheKey = `history:${symbol}:${days}`;
+    const sym = String(symbol || '').trim().toUpperCase();
+    const cacheKey = `history:${sym}:${days}`;
     const cached = await safeCacheGet(cacheKey);
     let prices;
 
@@ -129,7 +215,10 @@ class MarketDataService {
       start.setDate(start.getDate() - days);
 
       const provider = await this.getProvider();
-      prices = await provider.getHistoricalData(symbol, start, end);
+      prices = await provider.getHistoricalData(sym, start, end);
+      if (!prices || prices.length === 0) {
+        prices = await YahooClient.getHistoricalData(sym, days);
+      }
       if (prices && prices.length > 0) {
         await safeCacheSet(cacheKey, config.historicalPricesCacheTtl, prices);
       }
@@ -139,16 +228,18 @@ class MarketDataService {
   }
 
   static async getIntradayPrices(symbol) {
-    const cacheKey = `intraday:${symbol}`;
+    const sym = String(symbol || '').trim().toUpperCase();
+    const cacheKey = `intraday:${sym}`;
     const cached = await safeCacheGet(cacheKey);
     if (cached && Array.isArray(cached) && cached.length > 0) {
-      const last = new Date(cached[cached.length - 1].timestamp);
-      const now = new Date();
-      if (last.toDateString() === now.toDateString()) return cached;
+      return cached;
     }
 
     const provider = await this.getProvider();
-    const points = await provider.getIntradayData(symbol);
+    let points = await provider.getIntradayData(sym);
+    if (!points || points.length === 0) {
+      points = await YahooClient.getIntradayData(sym);
+    }
 
     if (points && points.length > 0) {
       await safeCacheSet(cacheKey, config.intradayCacheTtl, points);
@@ -160,8 +251,11 @@ class MarketDataService {
     const cached = await safeCacheGet('indices');
     if (cached && Array.isArray(cached) && cached.length > 0) return cached;
 
-    const provider = await this.getProvider();
-    const results = await provider.getIndices();
+    let results = await YahooClient.getIndices();
+    if (!results || results.length === 0) {
+      const provider = await this.getProvider();
+      results = await provider.getIndices();
+    }
     if (results && results.length > 0) {
       await safeCacheSet('indices', config.indicesCacheTtl, results);
       return results;
@@ -314,8 +408,19 @@ class MarketDataService {
   }
 
   static async getFundamentals(symbol) {
+    const sym = String(symbol || '').trim().toUpperCase();
+    const cacheKey = `fundamentals:${sym}`;
+    const cached = await safeCacheGet(cacheKey);
+    if (cached && cached.symbol) return cached;
+
+    const yahooFund = await YahooClient.getFundamentals(sym);
+    if (yahooFund) {
+      await safeCacheSet(cacheKey, config.historicalPricesCacheTtl, yahooFund);
+      return yahooFund;
+    }
+
     const provider = await this.getProvider();
-    return provider.getFundamentals(symbol);
+    return provider.getFundamentals(sym);
   }
 
   static async getStockNews(symbol) {
